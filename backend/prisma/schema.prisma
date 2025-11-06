@@ -1,0 +1,408 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ==========================================================
+// ENUMS
+// ==========================================================
+enum UserRole {
+  superadmin
+  manager
+  employee
+  telecaller
+}
+
+enum ActivityAction {
+  user_created
+  user_updated
+  user_deleted
+  client_created
+  client_updated
+  client_deleted
+  client_assigned
+  client_unassigned
+  login
+  logout
+}
+
+enum ClientType {
+  mautic
+  dropcowboy
+  general
+}
+
+enum CampaignType {
+  email
+  voicemail
+  call
+}
+
+enum CampaignStatus {
+  active
+  paused
+  completed
+  failed
+}
+
+enum SyncType {
+  manual
+  scheduled
+}
+
+enum SyncStatus {
+  success
+  failed
+  partial
+}
+
+enum MauticSyncStatus {
+  success
+  failed
+  partial
+}
+
+// ==========================================================
+// USER MANAGEMENT + ACTIVITY LOG
+// ==========================================================
+model User {
+  id        Int      @id @default(autoincrement())
+  name      String
+  email     String   @unique
+  password  String? // Optional: for future password-based auth
+  role      UserRole @default(employee)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // 🔹 Self-Relations
+  createdById  Int?
+  createdBy    User?  @relation("UserCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  createdUsers User[] @relation("UserCreatedBy")
+
+  superAdminId Int?
+  superAdmin   User?  @relation("SuperAdminManagers", fields: [superAdminId], references: [id], onDelete: SetNull)
+  managedUsers User[] @relation("SuperAdminManagers")
+
+  // 🔹 Manager ↔ Employees (M:N)
+  employees User[] @relation("ManagerEmployee")
+  managers  User[] @relation("ManagerEmployee")
+
+  // 🔹 Relations
+  activities      ActivityLog[]
+  createdClients  Client[]           @relation("ClientCreatedBy") // ✅ renamed for clarity
+  userAssignments ClientAssignment[] @relation("UserClientAssignments")
+  assignedClients ClientAssignment[] @relation("ClientAssignmentAssignedBy")
+  campaigns       Campaign[]
+
+  @@index([email])
+  @@index([role])
+  @@index([isActive])
+}
+
+model OTP {
+  id        Int      @id @default(autoincrement())
+  email     String   @db.VarChar(255)
+  otpHash   String   @db.VarChar(255)
+  expiresAt DateTime
+  verified  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([email])
+  @@index([expiresAt])
+}
+
+model ActivityLog {
+  id          Int            @id @default(autoincrement())
+  userId      Int
+  action      ActivityAction
+  description String?
+  entityType  String?
+  entityId    Int?
+  createdAt   DateTime       @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([action])
+}
+
+// ==========================================================
+// CLIENT MANAGEMENT
+// ==========================================================
+model Client {
+  id          Int        @id @default(autoincrement())
+  name        String     @db.VarChar(255)
+  clientType  ClientType @default(general)
+  email       String?    @db.VarChar(255)
+  phone       String?    @db.VarChar(50)
+  company     String?    @db.VarChar(255)
+  address     String?    @db.Text
+  website     String?    @db.VarChar(500)
+  description String?    @db.Text
+  isActive    Boolean    @default(true)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  // 🔹 Relations
+  createdById         Int
+  createdBy           User                 @relation("ClientCreatedBy", fields: [createdById], references: [id], onDelete: Cascade)
+  assignments         ClientAssignment[]
+  campaigns           Campaign[]
+  mauticClient        MauticClient?
+  dropCowboyCampaigns DropCowboyCampaign[]
+
+  @@index([name])
+  @@index([clientType])
+  @@index([createdById])
+  @@index([isActive])
+}
+
+model ClientAssignment {
+  id           Int      @id @default(autoincrement())
+  assignedAt   DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  clientId     Int
+  userId       Int
+  assignedById Int
+
+  client     Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  user       User   @relation("UserClientAssignments", fields: [userId], references: [id], onDelete: Cascade)
+  assignedBy User   @relation("ClientAssignmentAssignedBy", fields: [assignedById], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, userId])
+  @@index([clientId])
+  @@index([userId])
+  @@index([assignedById])
+}
+
+// ==========================================================
+// CAMPAIGNS (Unified)
+// ==========================================================
+model Campaign {
+  id          Int            @id @default(autoincrement())
+  name        String
+  type        CampaignType
+  status      CampaignStatus @default(active)
+  description String?
+  startDate   DateTime?
+  endDate     DateTime?
+  totalSent   Int            @default(0)
+  totalRead   Int            @default(0)
+  totalFailed Int            @default(0)
+  metadata    Json?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  clientId    Int
+  createdById Int
+  client      Client @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  createdBy   User   @relation(fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([clientId])
+  @@index([status])
+}
+
+// ==========================================================
+// DROP COWBOY INTEGRATION
+// ==========================================================
+model DropCowboyCampaign {
+  id           Int      @id @default(autoincrement())
+  clientId     Int?
+  campaignName String   @db.VarChar(255)
+  campaignId   String   @unique @db.VarChar(100)
+  isValid      Boolean  @default(true)
+  recordCount  Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  client  Client?                    @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  records DropCowboyCampaignRecord[]
+
+  @@index([campaignName])
+}
+
+model DropCowboyCampaignRecord {
+  id          Int       @id @default(autoincrement())
+  campaignId  String    @db.VarChar(100)
+  phoneNumber String    @db.VarChar(20)
+  status      String    @default("unknown")
+  cost        Decimal   @default(0.0) @db.Decimal(14, 6)
+  date        DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  importedFileId Int?
+  campaign       DropCowboyCampaign @relation(fields: [campaignId], references: [campaignId], onDelete: Cascade)
+  importedFile   ImportedFile?      @relation(fields: [importedFileId], references: [id], onDelete: SetNull)
+
+  @@unique([campaignId, phoneNumber, date])
+}
+
+model ImportedFile {
+  id         Int                        @id @default(autoincrement())
+  filename   String
+  processed  Boolean                    @default(false)
+  importedAt DateTime                   @default(now())
+  records    DropCowboyCampaignRecord[]
+}
+
+model SyncLog {
+  id                 Int        @id @default(autoincrement())
+  source             String     @default("dropcowboy")
+  syncType           SyncType
+  status             SyncStatus
+  filesDownloaded    Int        @default(0)
+  campaignsProcessed Int        @default(0)
+  totalRecords       Int        @default(0)
+  errorCount         Int        @default(0)
+  errorMessage       String?
+  syncStartedAt      DateTime   @default(now())
+  syncCompletedAt    DateTime?
+  durationSeconds    Int?
+  triggeredBy        String?
+
+  @@index([status])
+  @@index([syncStartedAt])
+}
+
+// ==========================================================
+// MAUTIC CRM INTEGRATION
+// ==========================================================
+model MauticClient {
+  id          Int       @id @default(autoincrement())
+  name        String    @db.VarChar(255)
+  mauticUrl   String    @db.VarChar(500)
+  username    String    @db.VarChar(255)
+  password    String    @db.Text
+  isActive    Boolean   @default(true)
+  lastSyncAt  DateTime?
+  syncVersion Int       @default(1)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  clientId  Int?             @unique
+  client    Client?          @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  contacts  MauticContact[]
+  emails    MauticEmail[]
+  segments  MauticSegment[]
+  campaigns MauticCampaign[]
+  syncLogs  MauticSyncLog[]
+
+  @@unique([name])
+  @@index([isActive])
+  @@index([lastSyncAt])
+}
+
+model MauticContact {
+  id              Int       @id @default(autoincrement())
+  mauticContactId Int
+  email           String    @db.VarChar(255)
+  firstName       String?   @db.VarChar(255)
+  lastName        String?   @db.VarChar(255)
+  phone           String?   @db.VarChar(50)
+  points          Int       @default(0)
+  tags            Json?
+  customFields    Json?
+  lastActive      DateTime?
+  importedAt      DateTime? @default(now())
+  lastFetchedAt   DateTime?
+  isSynced        Boolean   @default(false)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  clientId Int
+  client   MauticClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, mauticContactId])
+  @@index([email])
+  @@index([clientId])
+}
+
+model MauticEmail {
+  id            Int       @id @default(autoincrement())
+  mauticEmailId Int
+  name          String
+  subject       String?
+  sentCount     Int       @default(0)
+  readCount     Int       @default(0)
+  clickedCount  Int       @default(0)
+  isPublished   Boolean   @default(false)
+  importedAt    DateTime? @default(now())
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  clientId Int
+  client   MauticClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, mauticEmailId])
+  @@index([clientId])
+  @@index([isPublished])
+}
+
+model MauticSegment {
+  id              Int       @id @default(autoincrement())
+  mauticSegmentId Int
+  name            String
+  isPublished     Boolean   @default(false)
+  importedAt      DateTime? @default(now())
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  clientId Int
+  client   MauticClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, mauticSegmentId])
+  @@index([clientId])
+}
+
+model MauticCampaign {
+  id               Int       @id @default(autoincrement())
+  mauticCampaignId Int
+  name             String
+  description      String?
+  isPublished      Boolean   @default(false)
+  importedAt       DateTime? @default(now())
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  clientId Int
+  client   MauticClient @relation(fields: [clientId], references: [id], onDelete: Cascade)
+
+  @@unique([clientId, mauticCampaignId])
+  @@index([clientId])
+}
+
+model MauticSyncLog {
+  id              Int              @id @default(autoincrement())
+  mauticClientId  Int
+  status          MauticSyncStatus
+  syncType        String           @default("scheduled")
+  totalFetched    Int              @default(0)
+  totalUpdated    Int              @default(0)
+  totalInserted   Int              @default(0)
+  errorCount      Int              @default(0)
+  errorMessage    String?
+  startedAt       DateTime         @default(now())
+  completedAt     DateTime?
+  durationSeconds Int?
+  triggeredBy     String?
+  version         Int              @default(1)
+  createdAt       DateTime         @default(now())
+
+  mauticClient MauticClient @relation(fields: [mauticClientId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([mauticClientId])
+  @@index([startedAt])
+}
